@@ -12,7 +12,7 @@ import { errorMessage } from '../lib/api';
 import { cn } from '../lib/format';
 import { outbox } from '../lib/outbox';
 import { storage, uuid } from '../lib/storage';
-import { Button, ErrorBox, Field, Input, Modal, Spinner, Stepper, Textarea, useToast } from './ui';
+import { Button, ErrorBox, Field, Input, Modal, Spinner, Stepper, useToast } from './ui';
 
 export interface CartItem {
   key: string;
@@ -62,29 +62,42 @@ export function optionNames(catalog: Catalog, optionIds: number[]) {
   return optionIds.map((id) => options.find((o) => o.id === id)?.name).filter(Boolean) as string[];
 }
 
-/** Lange drücken öffnet die Details (Notiz/Optionen), kurz tippen fügt hinzu. */
+/**
+ * Lange drücken öffnet die Details (Notiz/Optionen), kurz tippen fügt hinzu.
+ *
+ * Kurzes Tippen läuft bewusst über "click" und nicht über "pointerup": Am Handy
+ * schickt der Browser nach dem Loslassen noch einen Klick an dieselbe Stelle.
+ * Öffnet sich das Fenster schon beim Loslassen, trifft dieser Klick den dunklen
+ * Hintergrund und schließt es sofort wieder.
+ */
 function useLongPress(onLong: () => void, onShort: () => void) {
   const timer = useRef<number | null>(null);
   const fired = useRef(false);
-  const start = () => {
-    fired.current = false;
-    timer.current = window.setTimeout(() => {
-      fired.current = true;
-      onLong();
-    }, 450);
-  };
   const cancel = () => {
     if (timer.current) window.clearTimeout(timer.current);
     timer.current = null;
   };
   return {
-    onPointerDown: start,
-    onPointerUp: () => {
+    onPointerDown: () => {
+      fired.current = false;
       cancel();
-      if (!fired.current) onShort();
+      timer.current = window.setTimeout(() => {
+        fired.current = true;
+        onLong();
+      }, 450);
     },
+    onPointerUp: cancel,
     onPointerLeave: cancel,
     onPointerCancel: cancel,
+    onClick: () => {
+      cancel();
+      // Nach langem Drücken ist das Fenster schon offen – kein zweites Mal hinzufügen.
+      if (fired.current) {
+        fired.current = false;
+        return;
+      }
+      onShort();
+    },
     onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
   };
 }
@@ -110,12 +123,6 @@ function ProductTile({
       type="button"
       disabled={product.soldOut}
       {...handlers}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          (product.optionGroupIds.length > 0 ? onDetails : onAdd)();
-        }
-      }}
       className={cn(
         'relative flex min-h-20 select-none flex-col justify-between rounded-2xl bg-white p-3 text-left shadow-sm ring-1 ring-slate-200 transition active:scale-95',
         product.soldOut && 'opacity-40',
@@ -343,6 +350,36 @@ function CustomItemSheet({
   );
 }
 
+interface NoteEdit {
+  key: string;
+  text: string;
+  /** Für wie viele Stück der Position die Notiz gilt (Rest bleibt ohne/mit alter Notiz). */
+  count: number;
+}
+
+/**
+ * Setzt die Notiz einer Warenkorb-Position. Gilt sie nur für einen Teil der
+ * Stückzahl, wird die Position geteilt (z. B. 3× Schnitzel → 2× + 1× "ohne Zwiebeln").
+ */
+function withNote(cart: CartItem[], edit: NoteEdit): CartItem[] {
+  const index = cart.findIndex((x) => x.key === edit.key);
+  if (index < 0) return cart;
+  const line = cart[index];
+  const count = Math.max(1, Math.min(edit.count, line.qty));
+  const whole = count >= line.qty;
+  const changed: Omit<CartItem, 'key'> = { ...line, qty: count, note: edit.text.trim() };
+  const key = cartKey(changed);
+  if (key === line.key) return cart;
+  let next = whole ? cart.filter((x) => x.key !== line.key) : cart.map((x) => (x === line ? { ...x, qty: x.qty - count } : x));
+  if (next.some((x) => x.key === key)) {
+    next = next.map((x) => (x.key === key ? { ...x, qty: Math.min(99, x.qty + count) } : x));
+  } else {
+    const at = whole ? index : index + 1;
+    next = [...next.slice(0, at), { ...changed, key }, ...next.slice(at)];
+  }
+  return next;
+}
+
 /** Station, an die die meisten Produkte der Kategorie gehen – Vorschlag für freie Artikel. */
 function likelyStation(catalog: Catalog, categoryId: number | undefined) {
   const counts = new Map<number, number>();
@@ -376,7 +413,7 @@ export function OrderScreen({
   const [details, setDetails] = useState<CatalogProduct | null>(null);
   const [customOpen, setCustomOpen] = useState(false);
   const [cartOpen, setCartOpen] = useState(false);
-  const [orderNote, setOrderNote] = useState('');
+  const [noteEdit, setNoteEdit] = useState<NoteEdit | null>(null);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -384,9 +421,6 @@ export function OrderScreen({
   useEffect(() => {
     if (activeCategory) storage.set('last-category', activeCategory.id);
   }, [activeCategory]);
-
-  // Produkte, die inzwischen ausverkauft sind oder fehlen, deutlich markieren.
-  const invalid = cart.filter((c) => isInvalid(catalog, c));
 
   const add = (item: Omit<CartItem, 'key'>) => {
     const key = cartKey(item);
@@ -415,9 +449,24 @@ export function OrderScreen({
     { goods: 0, deposit: 0 },
   );
 
+  /** Offene Notiz-Eingabe übernehmen (auch beim Schließen oder Senden – sonst ginge sie verloren). */
+  const commitNote = () => {
+    if (!noteEdit) return cart;
+    const next = withNote(cart, noteEdit);
+    setCart(next);
+    setNoteEdit(null);
+    return next;
+  };
+
+  const closeCart = () => {
+    commitNote();
+    setCartOpen(false);
+  };
+
   const send = async () => {
     if (cart.length === 0 || sending) return;
-    if (invalid.length > 0) {
+    const current = commitNote();
+    if (current.some((c) => isInvalid(catalog, c))) {
       setError('Bitte die rot markierten Positionen (ausverkauft oder nicht mehr verfügbar) entfernen.');
       setCartOpen(true);
       return;
@@ -428,8 +477,7 @@ export function OrderScreen({
       clientRequestId: uuid(),
       kind,
       tableId,
-      note: orderNote.trim() || undefined,
-      items: cart.map((c) =>
+      items: current.map((c) =>
         c.custom
           ? { custom: c.custom, qty: c.qty, optionIds: [], note: c.note || undefined }
           : { productId: c.productId!, qty: c.qty, optionIds: c.optionIds, note: c.note || undefined },
@@ -437,9 +485,8 @@ export function OrderScreen({
     };
     try {
       const result = await outbox.send(input, label);
-      const sentCart = cart;
+      const sentCart = current;
       setCart([]);
-      setOrderNote('');
       setCartOpen(false);
       storage.remove(draftKey);
       if ('queued' in result) {
@@ -501,6 +548,11 @@ export function OrderScreen({
             <span className="mt-1 text-sm font-semibold">Freier Artikel</span>
           </button>
         )}
+        {products.length > 0 && (
+          <p className="col-span-full pt-1 text-center text-xs text-slate-500">
+            Notiz zu einem Artikel: Produkt lange drücken oder im Warenkorb bei der Position „+ Notiz“ tippen.
+          </p>
+        )}
       </div>
 
       <div className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur">
@@ -547,7 +599,7 @@ export function OrderScreen({
 
       <Modal
         open={cartOpen}
-        onClose={() => setCartOpen(false)}
+        onClose={closeCart}
         title={`Bestellung – ${label}`}
         footer={
           <>
@@ -556,6 +608,7 @@ export function OrderScreen({
               onClick={() => {
                 if (confirm('Bestellung wirklich verwerfen?')) {
                   setCart([]);
+                  setNoteEdit(null);
                   setCartOpen(false);
                 }
               }}
@@ -586,18 +639,71 @@ export function OrderScreen({
                         <div className="text-sm text-slate-600">freier Artikel{station ? ` · an ${station.name}` : ''}</div>
                       )}
                       {names.length > 0 && <div className="text-sm text-slate-600">+ {names.join(', ')}</div>}
-                      {c.note && <div className="text-sm font-medium text-amber-700">! {c.note}</div>}
+                      {c.note && noteEdit?.key !== c.key && (
+                        <div className="text-sm font-medium text-amber-700">! {c.note}</div>
+                      )}
                       {showPrices && <div className="text-xs text-slate-500">{formatEuro(unit)} / Stück</div>}
                     </div>
                     <Stepper value={c.qty} onChange={(q) => setQty(c.key, q)} />
                   </div>
+                  {noteEdit?.key === c.key ? (
+                    <div className="mt-2 space-y-2 rounded-xl bg-amber-50 p-2 ring-1 ring-amber-200">
+                      <Input
+                        autoFocus
+                        value={noteEdit.text}
+                        onChange={(e) => setNoteEdit({ ...noteEdit, text: e.target.value })}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            commitNote();
+                          }
+                        }}
+                        placeholder="Notiz, z. B. ohne Zwiebeln"
+                        maxLength={200}
+                        enterKeyHint="done"
+                      />
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        {c.qty > 1 ? (
+                          <span className="flex items-center gap-1 text-sm text-slate-700">
+                            für
+                            <Stepper
+                              value={noteEdit.count}
+                              min={1}
+                              max={c.qty}
+                              onChange={(count) => setNoteEdit({ ...noteEdit, count })}
+                            />
+                            von {c.qty}
+                          </span>
+                        ) : (
+                          <span />
+                        )}
+                        <div className="flex gap-2">
+                          <Button size="sm" variant="ghost" onClick={() => setNoteEdit(null)}>
+                            Abbrechen
+                          </Button>
+                          <Button size="sm" onClick={() => commitNote()}>
+                            Übernehmen
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = commitNote();
+                        // Nach dem Übernehmen einer anderen Notiz kann sich die Position verschoben haben.
+                        if (next.some((x) => x.key === c.key)) setNoteEdit({ key: c.key, text: c.note, count: c.qty });
+                      }}
+                      className="mt-1 rounded-lg px-2 py-1 -ml-2 text-sm font-semibold text-sky-700 active:bg-sky-50"
+                    >
+                      {c.note ? 'Notiz ändern' : '+ Notiz'}
+                    </button>
+                  )}
                 </li>
               );
             })}
           </ul>
-          <Field label="Notiz zur ganzen Bestellung (optional)">
-            <Textarea rows={2} value={orderNote} onChange={(e) => setOrderNote(e.target.value)} maxLength={300} />
-          </Field>
           {showPrices && (
             <div className="rounded-2xl bg-slate-50 p-3 text-sm">
               <div className="flex justify-between">

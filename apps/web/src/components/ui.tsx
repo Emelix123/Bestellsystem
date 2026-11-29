@@ -223,6 +223,9 @@ export function Modal({
   wide?: boolean;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
+  // Nur schließen, wenn der Finger auch auf dem Hintergrund aufgesetzt hat. Sonst schließt
+  // der Klick, den das Handy nach dem Tippen auf einen Knopf nachschickt, das gerade geöffnete Fenster.
+  const pressedBackdrop = useRef(false);
   const keyboard = useKeyboardViewport(open);
   useEffect(() => {
     if (!open) return;
@@ -240,7 +243,13 @@ export function Modal({
       className="fixed inset-x-0 top-0 z-50 flex h-dvh items-end justify-center bg-slate-950/50 sm:items-center sm:p-4"
       // Mit offener Tastatur genau über den sichtbaren Bereich legen – das Fenster rutscht über die Tastatur.
       style={keyboard ? { top: keyboard.top, height: keyboard.height } : undefined}
-      onClick={onClose}
+      onPointerDown={(e) => {
+        pressedBackdrop.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && pressedBackdrop.current) onClose();
+        pressedBackdrop.current = false;
+      }}
     >
       <div
         ref={dialogRef}
