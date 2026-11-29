@@ -1,8 +1,10 @@
 import {
   formatEuro,
+  parseEuro,
   type Catalog,
   type CatalogProduct,
   type CreateOrderInput,
+  type CustomItemInput,
   type OrderDto,
 } from '@bestellsystem/shared';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -14,7 +16,9 @@ import { Button, ErrorBox, Field, Input, Modal, Spinner, Stepper, Textarea, useT
 
 export interface CartItem {
   key: string;
-  productId: number;
+  /** null bei freien Artikeln (dann ist `custom` gesetzt). */
+  productId: number | null;
+  custom?: CustomItemInput;
   qty: number;
   optionIds: number[];
   note: string;
@@ -22,16 +26,35 @@ export interface CartItem {
 
 export type SendResult = { order: OrderDto; cart: CartItem[] } | { queued: true; cart: CartItem[] };
 
-function cartKey(productId: number, optionIds: number[], note: string) {
-  return `${productId}|${[...optionIds].sort((a, b) => a - b).join(',')}|${note.trim()}`;
+function cartKey(item: Omit<CartItem, 'key'>) {
+  const note = item.note.trim();
+  if (item.custom) return `custom|${item.custom.stationId}|${item.custom.name}|${item.custom.priceCents}|${note}`;
+  return `${item.productId}|${[...item.optionIds].sort((a, b) => a - b).join(',')}|${note}`;
 }
 
-export function priceOf(catalog: Catalog, item: Pick<CartItem, 'productId' | 'optionIds'>) {
+export function priceOf(catalog: Catalog, item: Pick<CartItem, 'productId' | 'optionIds' | 'custom'>) {
+  if (item.custom) return { unit: item.custom.priceCents, deposit: 0 };
   const product = catalog.products.find((p) => p.id === item.productId);
   if (!product) return { unit: 0, deposit: 0 };
   const options = catalog.optionGroups.flatMap((g) => g.options);
   const delta = item.optionIds.reduce((s, id) => s + (options.find((o) => o.id === id)?.priceDeltaCents ?? 0), 0);
   return { unit: Math.max(0, product.priceCents + delta), deposit: product.depositCents };
+}
+
+/** Anzeigename einer Warenkorb-Position. */
+export function cartItemName(catalog: Catalog, item: Pick<CartItem, 'productId' | 'custom'>) {
+  if (item.custom) return item.custom.name;
+  return catalog.products.find((p) => p.id === item.productId)?.name ?? 'Unbekanntes Produkt';
+}
+
+/** Position kann nicht gesendet werden (ausverkauft, gelöscht, Station weg). */
+function isInvalid(catalog: Catalog, item: CartItem) {
+  if (item.custom) {
+    const stationId = item.custom.stationId;
+    return !catalog.settings.customItems || !catalog.stations.some((s) => s.id === stationId);
+  }
+  const product = catalog.products.find((p) => p.id === item.productId);
+  return !product || product.soldOut;
 }
 
 export function optionNames(catalog: Catalog, optionIds: number[]) {
@@ -209,6 +232,127 @@ function OptionSheet({
   );
 }
 
+/** Freier Artikel: Name, Preis und Station selbst eingeben. */
+function CustomItemSheet({
+  catalog,
+  defaultStationId,
+  onClose,
+  onAdd,
+}: {
+  catalog: Catalog;
+  defaultStationId: number;
+  onClose(): void;
+  onAdd(item: Omit<CartItem, 'key'>): void;
+}) {
+  const [name, setName] = useState('');
+  const [price, setPrice] = useState('');
+  const [stationId, setStationId] = useState(defaultStationId);
+  const [qty, setQty] = useState(1);
+  const [note, setNote] = useState('');
+  const priceRef = useRef<HTMLInputElement>(null);
+  const priceCents = parseEuro(price);
+  const priceOk = priceCents !== null && priceCents >= 0 && priceCents <= 100_000;
+  const missing = !name.trim() ? 'Bitte Namen eingeben' : !priceOk ? 'Bitte Preis eingeben' : null;
+
+  const submit = () => {
+    if (missing || priceCents === null) return;
+    onAdd({
+      productId: null,
+      custom: { name: name.trim(), priceCents, stationId },
+      qty,
+      optionIds: [],
+      note: note.trim(),
+    });
+  };
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="Freier Artikel"
+      footer={
+        <Button size="lg" variant="success" block disabled={!!missing} onClick={submit}>
+          {missing ?? `${qty}× hinzufügen · ${formatEuro(priceCents! * qty)}`}
+        </Button>
+      }
+    >
+      <form
+        className="space-y-5"
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+      >
+        <Field label="Bezeichnung (steht so auf dem Bon)">
+          <Input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                priceRef.current?.focus();
+              }
+            }}
+            placeholder="z. B. Kuchen, Sonderwunsch"
+            maxLength={60}
+            autoFocus
+            enterKeyHint="next"
+          />
+        </Field>
+        <Field label="Preis pro Stück (€)">
+          <Input
+            ref={priceRef}
+            value={price}
+            onChange={(e) => setPrice(e.target.value)}
+            placeholder="0,00"
+            inputMode="decimal"
+            enterKeyHint="done"
+          />
+        </Field>
+        {catalog.stations.length > 1 && (
+          <div>
+            <div className="mb-2 font-semibold">Geht an</div>
+            <div className="flex flex-wrap gap-2">
+              {catalog.stations.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => setStationId(s.id)}
+                  className={cn(
+                    'rounded-xl px-4 py-3 text-sm font-semibold ring-1 transition',
+                    s.id === stationId ? 'bg-slate-900 text-white ring-slate-900' : 'bg-white ring-slate-300',
+                  )}
+                >
+                  {s.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        <Field label="Notiz für die Küche / Theke">
+          <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="optional" maxLength={200} enterKeyHint="done" />
+        </Field>
+        <div className="flex items-center justify-between">
+          <span className="font-semibold">Anzahl</span>
+          <Stepper value={qty} min={1} onChange={setQty} size="lg" />
+        </div>
+        {/* Enter auf der Handy-Tastatur fügt hinzu. */}
+        <button type="submit" hidden />
+      </form>
+    </Modal>
+  );
+}
+
+/** Station, an die die meisten Produkte der Kategorie gehen – Vorschlag für freie Artikel. */
+function likelyStation(catalog: Catalog, categoryId: number | undefined) {
+  const counts = new Map<number, number>();
+  for (const p of catalog.products) {
+    if (p.categoryId === categoryId) counts.set(p.stationId, (counts.get(p.stationId) ?? 0) + 1);
+  }
+  const best = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+  return best ?? catalog.stations[0]?.id;
+}
+
 export function OrderScreen({
   catalog,
   kind,
@@ -230,6 +374,7 @@ export function OrderScreen({
   const activeCategory = categories.find((c) => c.id === categoryId) ?? categories[0];
   const [cart, setCart] = useState<CartItem[]>(() => storage.get<CartItem[]>(draftKey, []));
   const [details, setDetails] = useState<CatalogProduct | null>(null);
+  const [customOpen, setCustomOpen] = useState(false);
   const [cartOpen, setCartOpen] = useState(false);
   const [orderNote, setOrderNote] = useState('');
   const [sending, setSending] = useState(false);
@@ -241,13 +386,10 @@ export function OrderScreen({
   }, [activeCategory]);
 
   // Produkte, die inzwischen ausverkauft sind oder fehlen, deutlich markieren.
-  const invalid = cart.filter((c) => {
-    const p = catalog.products.find((x) => x.id === c.productId);
-    return !p || p.soldOut;
-  });
+  const invalid = cart.filter((c) => isInvalid(catalog, c));
 
   const add = (item: Omit<CartItem, 'key'>) => {
-    const key = cartKey(item.productId, item.optionIds, item.note);
+    const key = cartKey(item);
     setCart((c) => {
       const existing = c.find((x) => x.key === key);
       if (existing) return c.map((x) => (x.key === key ? { ...x, qty: Math.min(99, x.qty + item.qty) } : x));
@@ -260,7 +402,7 @@ export function OrderScreen({
 
   const countByProduct = useMemo(() => {
     const m = new Map<number, number>();
-    for (const c of cart) m.set(c.productId, (m.get(c.productId) ?? 0) + c.qty);
+    for (const c of cart) if (c.productId !== null) m.set(c.productId, (m.get(c.productId) ?? 0) + c.qty);
     return m;
   }, [cart]);
 
@@ -276,7 +418,7 @@ export function OrderScreen({
   const send = async () => {
     if (cart.length === 0 || sending) return;
     if (invalid.length > 0) {
-      setError('Bitte ausverkaufte Produkte aus der Bestellung entfernen.');
+      setError('Bitte die rot markierten Positionen (ausverkauft oder nicht mehr verfügbar) entfernen.');
       setCartOpen(true);
       return;
     }
@@ -287,7 +429,11 @@ export function OrderScreen({
       kind,
       tableId,
       note: orderNote.trim() || undefined,
-      items: cart.map((c) => ({ productId: c.productId, qty: c.qty, optionIds: c.optionIds, note: c.note || undefined })),
+      items: cart.map((c) =>
+        c.custom
+          ? { custom: c.custom, qty: c.qty, optionIds: [], note: c.note || undefined }
+          : { productId: c.productId!, qty: c.qty, optionIds: c.optionIds, note: c.note || undefined },
+      ),
     };
     try {
       const result = await outbox.send(input, label);
@@ -345,6 +491,16 @@ export function OrderScreen({
           />
         ))}
         {products.length === 0 && <p className="col-span-full p-6 text-center text-slate-500">Keine Produkte.</p>}
+        {catalog.settings.customItems && catalog.stations.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setCustomOpen(true)}
+            className="flex min-h-20 select-none flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-300 p-3 text-center text-slate-600 transition active:scale-95 active:bg-white"
+          >
+            <span className="text-2xl leading-none">+</span>
+            <span className="mt-1 text-sm font-semibold">Freier Artikel</span>
+          </button>
+        )}
       </div>
 
       <div className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur">
@@ -377,6 +533,18 @@ export function OrderScreen({
         />
       )}
 
+      {customOpen && (
+        <CustomItemSheet
+          catalog={catalog}
+          defaultStationId={likelyStation(catalog, activeCategory?.id) ?? catalog.stations[0].id}
+          onClose={() => setCustomOpen(false)}
+          onAdd={(item) => {
+            add(item);
+            setCustomOpen(false);
+          }}
+        />
+      )}
+
       <Modal
         open={cartOpen}
         onClose={() => setCartOpen(false)}
@@ -404,16 +572,19 @@ export function OrderScreen({
           {error && <ErrorBox>{error}</ErrorBox>}
           <ul className="divide-y divide-slate-100">
             {cart.map((c) => {
-              const product = catalog.products.find((p) => p.id === c.productId);
               const { unit } = priceOf(catalog, c);
               const names = optionNames(catalog, c.optionIds);
+              const station = c.custom && catalog.stations.find((s) => s.id === c.custom!.stationId);
               return (
                 <li key={c.key} className="py-3">
                   <div className="flex items-center gap-3">
                     <div className="min-w-0 flex-1">
-                      <div className={cn('font-semibold', (!product || product.soldOut) && 'text-red-600 line-through')}>
-                        {product?.name ?? 'Unbekanntes Produkt'}
+                      <div className={cn('font-semibold', isInvalid(catalog, c) && 'text-red-600 line-through')}>
+                        {cartItemName(catalog, c)}
                       </div>
+                      {c.custom && (
+                        <div className="text-sm text-slate-600">freier Artikel{station ? ` · an ${station.name}` : ''}</div>
+                      )}
                       {names.length > 0 && <div className="text-sm text-slate-600">+ {names.join(', ')}</div>}
                       {c.note && <div className="text-sm font-medium text-amber-700">! {c.note}</div>}
                       {showPrices && <div className="text-xs text-slate-500">{formatEuro(unit)} / Stück</div>}

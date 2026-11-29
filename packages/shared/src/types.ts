@@ -75,6 +75,8 @@ export interface TenantSettings {
   waiterCancelMinutes: number;
   /** Werte in Euro in der Statistik anzeigen und exportieren. */
   statsShowValues: boolean;
+  /** Bedienung darf freie Artikel mit eigenem Namen und Preis bonieren. */
+  customItems: boolean;
 }
 
 export const DEFAULT_TENANT_SETTINGS: TenantSettings = {
@@ -89,6 +91,7 @@ export const DEFAULT_TENANT_SETTINGS: TenantSettings = {
   waiterCanCancel: true,
   waiterCancelMinutes: 5,
   statsShowValues: false,
+  customItems: true,
 };
 
 export function mergeSettings(partial: Partial<TenantSettings> | null | undefined): TenantSettings {

@@ -70,6 +70,12 @@ export function SettingsPage() {
           description="Rechner für Summe, getrennt zahlen, Pfand und Rückgeld. Speichert nichts und erfasst keine Zahlungen."
         />
         <Toggle checked={s.deposit} onChange={(v) => set('deposit', v)} label="Pfand" description="Pfandbetrag pro Produkt und Pfand-Rückgabe in der Rechnungshilfe." />
+        <Toggle
+          checked={s.customItems}
+          onChange={(v) => set('customItems', v)}
+          label="Freie Artikel"
+          description="Bedienung und To-Go können einen Artikel mit eigenem Namen und Preis bonieren und wählen, an welche Station er geht."
+        />
         <Toggle checked={s.waiterCanCancel} onChange={(v) => set('waiterCanCancel', v)} label="Bedienung darf eigene Bestellungen stornieren" />
         {s.waiterCanCancel && (
           <div className="py-2">

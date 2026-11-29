@@ -10,7 +10,17 @@ export type BonSize = 1 | 2 | 3;
 export type BonAlign = 'left' | 'center' | 'right';
 
 export type BonLine =
-  | { t: 'text'; text: string; align?: BonAlign; bold?: boolean; size?: BonSize; invert?: boolean }
+  | {
+      t: 'text';
+      text: string;
+      align?: BonAlign;
+      bold?: boolean;
+      size?: BonSize;
+      /** Weiß auf Schwarz, mit je einem Leerzeichen Rand links und rechts. */
+      invert?: boolean;
+      /** Einrückung in Zeichen der jeweiligen Schriftgröße, gilt auch für umbrochene Zeilen. */
+      indent?: number;
+    }
   | { t: 'cols'; left: string; right: string; bold?: boolean; size?: BonSize }
   | { t: 'sep'; char?: string }
   | { t: 'feed'; n?: number }
@@ -92,11 +102,16 @@ export function layoutBon(doc: BonDoc, profile: BonProfile): LaidOutLine[] {
         break;
       case 'text': {
         const size = line.size ?? 1;
-        const width = Math.max(1, Math.floor(profile.widthChars / size));
+        const fullWidth = Math.max(1, Math.floor(profile.widthChars / size));
+        const indent = Math.min(line.indent ?? 0, Math.floor(fullWidth / 2));
+        const width = fullWidth - indent;
+        // Invertierter Text bekommt links und rechts ein Leerzeichen Rand – sonst klebt die Schrift am schwarzen Rand.
+        const pad = line.invert && width > 4 ? 1 : 0;
         const text = normalizeText(line.text, codepage);
-        for (const part of wrap(text, width)) {
+        for (const raw of wrap(text, width - 2 * pad)) {
+          const part = pad ? ` ${raw} ` : raw;
           out.push({
-            indent: indentFor(part, width, line.align ?? 'left'),
+            indent: indent + indentFor(part, width, line.align ?? 'left'),
             text: part,
             size,
             bold: !!line.bold,
@@ -172,32 +187,53 @@ export function locationLabel(location: BonLocation): string {
     : `Abholnr. ${location.pickupNumber}`;
 }
 
+/**
+ * Bon für eine Station. Groß steht, was man beim Zubereiten und Servieren
+ * braucht: wohin (Tisch/Abholnummer), was (Anzahl, Produkt, Beilagen) und
+ * Sonderwünsche. Klein steht, was man nur zum Nachfragen braucht (Bedienung,
+ * Uhrzeit, Bestellnummer, Station – die Station kennt sich selbst).
+ */
 export function buildTicketBon(input: TicketBonInput): BonDoc {
   const lines: BonLine[] = [];
   if (input.banner) {
-    lines.push({ t: 'text', text: ` ${input.banner} `, align: 'center', size: 2, bold: true, invert: true });
+    lines.push({ t: 'text', text: input.banner, align: 'center', size: 2, bold: true, invert: true });
   }
-  lines.push({ t: 'text', text: input.stationName.toUpperCase(), align: 'center', size: 2, bold: true });
+
+  // Wohin?
   if (input.location.kind === 'table') {
-    lines.push({ t: 'text', text: input.location.areaName, align: 'center', size: 2 });
+    if (input.location.areaName) lines.push({ t: 'text', text: input.location.areaName, align: 'center', size: 2, bold: true });
     lines.push({ t: 'text', text: `Tisch ${input.location.tableLabel}`, align: 'center', size: 3, bold: true });
   } else {
-    lines.push({ t: 'text', text: 'TO-GO', align: 'center', size: 2 });
+    lines.push({ t: 'text', text: 'TO-GO', align: 'center', size: 2, bold: true });
     lines.push({ t: 'text', text: `Nr. ${input.location.pickupNumber}`, align: 'center', size: 3, bold: true });
   }
+
+  // Zum Nachfragen – klein.
   lines.push({ t: 'cols', left: input.waiterName, right: input.time });
-  lines.push({ t: 'cols', left: `Bestellung #${input.orderNumber}`, right: input.part ?? '' });
-  lines.push({ t: 'sep' });
-  for (const item of input.items) {
-    lines.push({ t: 'text', text: `${item.qty}x ${item.name}`, size: 2, bold: true });
-    for (const opt of item.options) lines.push({ t: 'text', text: `   + ${opt}`, bold: true });
-    if (item.note) lines.push({ t: 'text', text: ` ! ${item.note} `, bold: true, invert: true });
-  }
+  lines.push({
+    t: 'cols',
+    left: `Bestellung #${input.orderNumber}`,
+    right: [input.stationName, input.part].filter(Boolean).join(' '),
+  });
+  lines.push({ t: 'sep', char: '=' });
+
+  // Notiz zur ganzen Bestellung vor den Positionen – sie gilt für alles darunter.
   if (input.orderNote) {
+    lines.push({ t: 'text', text: 'NOTIZ ZUR BESTELLUNG:', bold: true });
+    lines.push({ t: 'text', text: input.orderNote, size: 2, bold: true, invert: true });
     lines.push({ t: 'sep' });
-    lines.push({ t: 'text', text: `Notiz: ${input.orderNote}`, bold: true });
   }
-  lines.push({ t: 'sep' });
+
+  // Was? Bei Beilagen oder Notizen eine Leerzeile zwischen den Positionen, damit klar ist, was wozu gehört.
+  const detailed = input.items.some((i) => i.options.length > 0 || !!i.note);
+  input.items.forEach((item, index) => {
+    if (detailed && index > 0) lines.push({ t: 'feed' });
+    lines.push({ t: 'text', text: `${item.qty}x ${item.name}`, size: 2, bold: true });
+    for (const opt of item.options) lines.push({ t: 'text', text: `+ ${opt}`, size: 2, indent: 1 });
+    // Notiz ohne Einrückung: Schwarz hebt sie schon ab, und auf 58-mm-Papier zählt jedes Zeichen.
+    if (item.note) lines.push({ t: 'text', text: `! ${item.note}`, size: 2, bold: true, invert: true });
+  });
+  lines.push({ t: 'sep', char: '=' });
   return { lines };
 }
 

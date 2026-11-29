@@ -1,4 +1,4 @@
-import { formatEuro, type Catalog, type OrderDto, type TicketStatus } from '@bestellsystem/shared';
+import { formatEuro, type Catalog, type OrderDto, type OrderItemDto, type TicketStatus } from '@bestellsystem/shared';
 import { useState } from 'react';
 import { api, errorMessage } from '../lib/api';
 import { cn, orderPlace, timeOf } from '../lib/format';
@@ -6,12 +6,26 @@ import { BillingHelper } from './BillingHelper';
 import { depositValues, linesFromOrder } from './SentSheet';
 import { Badge, Button, Empty, ErrorBox, Field, Input, Modal, Stepper, useToast } from './ui';
 
-const STATUS: Record<TicketStatus, { label: string; tone: 'slate' | 'amber' | 'green' | 'red' }> = {
+type Tone = 'slate' | 'amber' | 'green' | 'red' | 'blue';
+
+const STATUS: Record<TicketStatus, { label: string; tone: Tone }> = {
   open: { label: 'offen', tone: 'amber' },
-  accepted: { label: 'in Arbeit', tone: 'amber' },
+  accepted: { label: 'in Arbeit', tone: 'blue' },
   done: { label: 'fertig', tone: 'green' },
   cancelled: { label: 'storniert', tone: 'red' },
 };
+
+/**
+ * Status einer Position aus Sicht der Bedienung. Stationen ohne Tablet melden
+ * nichts zurück – dort heißt "fertig" nur, dass der Bon raus ist ("gebongt").
+ */
+function itemStatus(order: OrderDto, item: OrderItemDto): { label: string; tone: Tone } {
+  if (item.qty === item.cancelledQty) return STATUS.cancelled;
+  const ticket = order.tickets.find((t) => t.id === item.ticketId);
+  if (!ticket) return { label: 'gebongt', tone: 'slate' };
+  if (ticket.status === 'done' && !ticket.display) return { label: 'gebongt', tone: 'slate' };
+  return STATUS[ticket.status];
+}
 
 function CancelDialog({ order, onClose, onDone }: { order: OrderDto; onClose(): void; onDone(): void }) {
   const toast = useToast();
@@ -131,25 +145,28 @@ export function OrderHistory({
                   {showPlace && <span className="text-sm font-semibold">{orderPlace(o)}</span>}
                   <span className="text-sm text-slate-500">{o.waiterName}</span>
                 </div>
-                <div className="mt-1 flex flex-wrap gap-1">
-                  {o.tickets.map((t) => (
-                    <Badge key={t.id} tone={STATUS[t.status].tone}>
-                      {t.stationName}: {STATUS[t.status].label}
-                    </Badge>
-                  ))}
-                </div>
-                <ul className="mt-2 space-y-0.5 text-sm">
-                  {o.items.map((i) => (
-                    <li key={i.id} className={cn(i.qty === i.cancelledQty && 'text-slate-400 line-through')}>
-                      {i.qty === i.cancelledQty ? i.qty : i.qty - i.cancelledQty}× {i.name}
-                      {i.options.length > 0 && <span className="text-slate-500"> ({i.options.map((x) => x.name).join(', ')})</span>}
-                      {i.cancelledQty > 0 && i.qty !== i.cancelledQty && (
-                        <span className="text-red-600"> ({i.cancelledQty} storniert)</span>
-                      )}
-                      {i.note && <span className="text-amber-700"> ! {i.note}</span>}
-                    </li>
-                  ))}
+                <ul className="mt-2 divide-y divide-slate-100 text-sm">
+                  {o.items.map((i) => {
+                    const status = itemStatus(o, i);
+                    const gone = i.qty === i.cancelledQty;
+                    return (
+                      <li key={i.id} className="flex items-start gap-2 py-1.5">
+                        <div className={cn('min-w-0 flex-1', gone && 'text-slate-400 line-through')}>
+                          <span className="font-semibold">
+                            {gone ? i.qty : i.qty - i.cancelledQty}× {i.name}
+                          </span>
+                          {i.options.length > 0 && <span className="text-slate-500"> ({i.options.map((x) => x.name).join(', ')})</span>}
+                          {i.cancelledQty > 0 && !gone && <span className="text-red-600"> ({i.cancelledQty} storniert)</span>}
+                          {i.note && <div className="font-medium text-amber-700">! {i.note}</div>}
+                        </div>
+                        <Badge tone={status.tone} className="mt-0.5 shrink-0">
+                          {status.label}
+                        </Badge>
+                      </li>
+                    );
+                  })}
                 </ul>
+                {o.note && <div className="mt-1 text-sm font-medium text-amber-700">Notiz: {o.note}</div>}
               </div>
               <div className="flex flex-col items-end gap-2">
                 {showPrices && <span className="font-semibold tabular-nums">{formatEuro(total)}</span>}

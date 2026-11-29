@@ -1,14 +1,19 @@
 import type { OrderDto, TicketDto } from '@bestellsystem/shared';
-import { asc, desc, eq, inArray, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, type SQL } from 'drizzle-orm';
 import type { DbOrTx } from '../db/client';
-import { orderItems, orders, tickets } from '../db/schema';
+import { orderItems, orders, stations, tickets } from '../db/schema';
 import { iso } from '../lib/time';
 
 type OrderRow = typeof orders.$inferSelect;
 type ItemRow = typeof orderItems.$inferSelect;
 type TicketRow = typeof tickets.$inferSelect;
 
-export function toOrderDto(order: OrderRow, items: ItemRow[], ticketRows: TicketRow[]): OrderDto {
+export function toOrderDto(
+  order: OrderRow,
+  items: ItemRow[],
+  ticketRows: TicketRow[],
+  displayStations: ReadonlySet<number> = new Set(),
+): OrderDto {
   return {
     id: order.id,
     number: order.number,
@@ -36,7 +41,13 @@ export function toOrderDto(order: OrderRow, items: ItemRow[], ticketRows: Ticket
       options: i.options,
       note: i.note,
     })),
-    tickets: ticketRows.map((t) => ({ id: t.id, stationId: t.stationId, stationName: t.stationName, status: t.status })),
+    tickets: ticketRows.map((t) => ({
+      id: t.id,
+      stationId: t.stationId,
+      stationName: t.stationName,
+      status: t.status,
+      display: t.stationId !== null && displayStations.has(t.stationId),
+    })),
   };
 }
 
@@ -46,11 +57,23 @@ export async function loadOrders(db: DbOrTx, where: SQL | undefined, limit = 100
   const ids = orderRows.map((o) => o.id);
   const itemRows = await db.select().from(orderItems).where(inArray(orderItems.orderId, ids)).orderBy(asc(orderItems.id));
   const ticketRows = await db.select().from(tickets).where(inArray(tickets.orderId, ids)).orderBy(asc(tickets.id));
+  const stationIds = [...new Set(ticketRows.flatMap((t) => (t.stationId === null ? [] : [t.stationId])))];
+  const displayStations = new Set(
+    stationIds.length
+      ? (
+          await db
+            .select({ id: stations.id })
+            .from(stations)
+            .where(and(inArray(stations.id, stationIds), eq(stations.showOnDisplay, true)))
+        ).map((s) => s.id)
+      : [],
+  );
   return orderRows.map((o) =>
     toOrderDto(
       o,
       itemRows.filter((i) => i.orderId === o.id),
       ticketRows.filter((t) => t.orderId === o.id),
+      displayStations,
     ),
   );
 }

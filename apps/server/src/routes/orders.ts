@@ -1,4 +1,4 @@
-import type { Catalog, PickupBoard } from '@bestellsystem/shared';
+import type { Catalog, PickupBoard, TableActivity } from '@bestellsystem/shared';
 import { and, asc, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import type { AppContext } from '../context';
@@ -30,12 +30,23 @@ const createOrderSchema = z.object({
   note: z.string().max(300).optional(),
   items: z
     .array(
-      z.object({
-        productId: z.number().int().positive(),
-        qty: z.number().int().min(1).max(99),
-        optionIds: z.array(z.number().int().positive()).max(30).default([]),
-        note: z.string().max(200).optional(),
-      }),
+      z
+        .object({
+          productId: z.number().int().positive().optional(),
+          custom: z
+            .object({
+              name: z.string().trim().min(1, 'Bitte einen Namen für den freien Artikel eingeben.').max(60),
+              priceCents: z.number().int().min(0).max(100_000),
+              stationId: z.number().int().positive(),
+            })
+            .optional(),
+          qty: z.number().int().min(1).max(99),
+          optionIds: z.array(z.number().int().positive()).max(30).default([]),
+          note: z.string().max(200).optional(),
+        })
+        .refine((i) => (i.productId === undefined) !== (i.custom === undefined), {
+          message: 'Jede Position braucht ein Produkt oder einen freien Artikel.',
+        }),
     )
     .min(1, 'Die Bestellung ist leer.')
     .max(100),
@@ -178,6 +189,31 @@ export function registerOrderRoutes(app: FastifyInstance, ctx: AppContext) {
       conditions.push(eq(orders.waiterId, auth.user.id));
     }
     return loadOrders(ctx.db, and(...conditions), q.limit);
+  });
+
+  /** Übersicht für die Tischauswahl: Welche Tische haben Bestellungen, was ist noch offen? */
+  app.get('/api/tables/activity', async (req): Promise<TableActivity[]> => {
+    const { tenantId } = requireTenant(req, 'waiter');
+    const q = parse(z.object({ hours: z.coerce.number().min(0.1).max(48).default(12) }), req.query);
+    const event = await requireActiveEvent(ctx.db, tenantId);
+    const since = new Date(Date.now() - q.hours * 3_600_000);
+    const res = await ctx.db.execute<{ table_id: number; orders: number; open_items: number; last_ms: number }>(sql`
+      select o.table_id,
+             count(distinct o.id)::int as orders,
+             coalesce(sum(i.qty - i.cancelled_qty) filter (where t.status in ('open', 'accepted')), 0)::int as open_items,
+             (extract(epoch from max(o.created_at)) * 1000)::float8 as last_ms
+      from orders o
+      left join order_items i on i.order_id = o.id
+      left join tickets t on t.id = i.ticket_id
+      where o.tenant_id = ${tenantId} and o.event_id = ${event.id} and o.kind = 'table'
+        and o.table_id is not null and o.created_at > ${since}
+      group by o.table_id`);
+    return res.rows.map((r) => ({
+      tableId: r.table_id,
+      orders: r.orders,
+      openItems: r.open_items,
+      lastOrderAt: new Date(Number(r.last_ms)).toISOString(),
+    }));
   });
 
   app.get('/api/orders/:id', async (req) => {

@@ -58,12 +58,48 @@ describe('Bon-Layout', () => {
       items: [{ qty: 2, name: 'Schnitzel', options: ['Pommes'], note: 'ohne Zitrone' }],
     });
     const text = bonToPlainText(doc, profile);
-    expect(text).toContain('KÜCHE');
+    expect(text).toContain('Küche');
     expect(text).toContain('Tisch 12');
     expect(text).toContain('2x Schnitzel');
     expect(text).toContain('+ Pommes');
     expect(text).toContain('! ohne Zitrone');
     expect(text).toContain('Bestellung #7');
+  });
+
+  it('druckt Tisch, Positionen, Beilagen und Notizen groß, den Rest klein', () => {
+    const doc = buildTicketBon({
+      stationName: 'Küche',
+      location: { kind: 'table', areaName: 'Zelt', tableLabel: '12' },
+      orderNumber: 7,
+      waiterName: 'Anna',
+      time: '19:42',
+      orderNote: 'alles zusammen bringen',
+      items: [
+        { qty: 2, name: 'Schnitzel', options: ['Pommes'], note: 'ohne Zitrone' },
+        { qty: 1, name: 'Wurst', options: [] },
+      ],
+    });
+    const lines = layoutBon(doc, profile);
+    const find = (s: string) => lines.find((l) => l.text.includes(s))!;
+    expect(find('Tisch 12').size).toBe(3);
+    expect(find('2x Schnitzel').size).toBe(2);
+    expect(find('+ Pommes')).toMatchObject({ size: 2, indent: 1 });
+    expect(find('! ohne Zitrone')).toMatchObject({ size: 2, bold: true, invert: true, indent: 0 });
+    expect(find('alles zusammen')).toMatchObject({ size: 2, invert: true });
+    expect(find('Anna').size).toBe(1);
+    expect(find('Küche').size).toBe(1);
+    // Notiz zur Bestellung steht vor den Positionen.
+    expect(lines.indexOf(find('alles zusammen'))).toBeLessThan(lines.indexOf(find('2x Schnitzel')));
+  });
+
+  it('rückt umbrochene Zeilen ein und gibt invertiertem Text Rand', () => {
+    const lines = layoutBon(
+      { lines: [{ t: 'text', text: '! bitte ohne Zwiebeln', size: 2, invert: true, indent: 1 }] },
+      profile,
+    );
+    // 32 Zeichen / Größe 2 = 16, minus 1 Einrückung, minus 2 Rand = 13 Zeichen Text pro Zeile
+    expect(lines.map((l) => l.text)).toEqual([' ! bitte ohne ', ' Zwiebeln ']);
+    expect(lines.every((l) => l.indent === 1)).toBe(true);
   });
 });
 
@@ -92,8 +128,9 @@ describe('ESC/POS', () => {
         { widthChars: 6, codepage: 'ascii', cut: false },
       ),
     );
+    // "AB" mit Rand = " AB " (4 Zeichen) → 2 Leerzeichen Einrückung, dann Invers an, dann der Text samt Rand
     const start = bytes.indexOf(0x20);
-    expect(bytes.slice(start, start + 7)).toEqual([0x20, 0x20, 0x20, 0x20, 0x1d, 0x42, 0x01]);
+    expect(bytes.slice(start, start + 9)).toEqual([0x20, 0x20, 0x1d, 0x42, 0x01, 0x20, 0x41, 0x42, 0x20]);
   });
 });
 

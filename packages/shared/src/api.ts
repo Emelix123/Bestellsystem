@@ -109,12 +109,26 @@ export interface Catalog {
 
 // ---------------------------------------------------------------- Bestellungen
 
+/** Freier Artikel: Name und Preis tippt die Bedienung selbst ein. */
+export interface CustomItemInput {
+  name: string;
+  /** Einzelpreis in Cent. */
+  priceCents: number;
+  /** Station, an die der Artikel geht (Bon/Tablet). */
+  stationId: number;
+}
+
+/** Genau eins von beiden: `productId` (Produkt aus dem Katalog) oder `custom`. */
 export interface OrderItemInput {
-  productId: number;
+  productId?: number;
+  custom?: CustomItemInput;
   qty: number;
   optionIds: number[];
   note?: string;
 }
+
+/** Bezeichnung freier Artikel in Statistik und Export. */
+export const CUSTOM_ITEM_CATEGORY = 'Freier Artikel';
 
 export interface CreateOrderInput {
   /** Vom Gerät erzeugte UUID – verhindert Doppelbestellungen bei Netzproblemen. */
@@ -151,6 +165,20 @@ export interface TicketRef {
   stationId: number | null;
   stationName: string;
   status: TicketStatus;
+  /**
+   * Station arbeitet mit Tablet-Warteschlange. Ohne Tablet ist ein Ticket sofort
+   * "fertig" – für die Bedienung heißt das nur "gebongt", nicht "zubereitet".
+   */
+  display: boolean;
+}
+
+/** Was an einem Tisch los ist – für die Tischauswahl. */
+export interface TableActivity {
+  tableId: number;
+  orders: number;
+  /** Stück, die an einer Station mit Tablet noch offen oder in Arbeit sind. */
+  openItems: number;
+  lastOrderAt: string;
 }
 
 export type TogoState = 'preparing' | 'ready' | 'picked_up';

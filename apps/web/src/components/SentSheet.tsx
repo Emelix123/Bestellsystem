@@ -1,7 +1,7 @@
 import { formatEuro, type Catalog, type OrderDto } from '@bestellsystem/shared';
 import { useState } from 'react';
 import { BillingHelper, type BillingLine } from './BillingHelper';
-import { optionNames, priceOf, type CartItem } from './OrderScreen';
+import { cartItemName, optionNames, priceOf, type CartItem } from './OrderScreen';
 import { Button, Modal } from './ui';
 
 export function depositValues(catalog: Catalog) {
@@ -23,12 +23,11 @@ export function linesFromOrder(order: OrderDto): BillingLine[] {
 
 export function linesFromCart(catalog: Catalog, cart: CartItem[]): BillingLine[] {
   return cart.map((c) => {
-    const product = catalog.products.find((p) => p.id === c.productId);
     const { unit, deposit } = priceOf(catalog, c);
     const names = optionNames(catalog, c.optionIds);
     return {
       key: c.key,
-      name: `${product?.name ?? '?'}${names.length ? ` (${names.join(', ')})` : ''}`,
+      name: `${cartItemName(catalog, c)}${names.length ? ` (${names.join(', ')})` : ''}`,
       unitPriceCents: unit,
       depositCents: deposit,
       qty: c.qty,

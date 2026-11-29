@@ -31,6 +31,7 @@ const settingsSchema = z
     waiterCanCancel: z.boolean(),
     waiterCancelMinutes: z.number().int().min(1).max(600),
     statsShowValues: z.boolean(),
+    customItems: z.boolean(),
   })
   .partial();
 

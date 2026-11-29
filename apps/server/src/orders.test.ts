@@ -1,4 +1,12 @@
-import { bonToPlainText, type Catalog, type OrderDto, type PrintJobDto, type TicketDto } from '@bestellsystem/shared';
+import {
+  bonToPlainText,
+  type Catalog,
+  type OrderDto,
+  type PrintJobDto,
+  type StatsResponse,
+  type TableActivity,
+  type TicketDto,
+} from '@bestellsystem/shared';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Client, createTestEnv, loginPin, requestId, type TestEnv } from './test/helpers';
 
@@ -104,7 +112,7 @@ describe('Tischbestellung', () => {
     expect(printed.every((j) => j.status === 'done')).toBe(true);
     const beer = printed.find((j) => j.printerName === 'Bierstand')!;
     const text = bonToPlainText(beer.doc, { widthChars: 48, codepage: 'cp858' });
-    expect(text).toContain('BIER');
+    expect(text).toContain('Bier');
     expect(text).toContain('Tisch 3');
     expect(text).toContain('4x Helles 0,5 l');
     expect(text).not.toContain('Schnitzel');
@@ -168,6 +176,73 @@ describe('Tischbestellung', () => {
     expect(res.status).toBe(409);
     expect(res.body.error).toContain('ausverkauft');
     await kitchen.post(`/api/products/${pommes.id}/sold-out`, { soldOut: false });
+  });
+
+  it('zeigt bei der Tischauswahl, welche Tische Bestellungen haben und was noch offen ist', async () => {
+    const res = await anna.get<TableActivity[]>('/api/tables/activity');
+    expect(res.status).toBe(200);
+    const t3 = res.body.find((a) => a.tableId === table('Gang A', '3').id)!;
+    expect(t3.orders).toBe(1);
+    // 2× Schnitzel warten an der Küche (Tablet), Getränke/Bier sind ohne Tablet sofort erledigt.
+    expect(t3.openItems).toBe(2);
+    expect(res.body.find((a) => a.tableId === table('Gang A', '2').id)).toBeUndefined();
+    expect(order.tickets.map((t) => [t.stationName, t.display])).toEqual([
+      ['Küche', true],
+      ['Getränke', false],
+      ['Bier', false],
+    ]);
+  });
+
+  it('nimmt freie Artikel mit eigenem Namen, Preis und Station an', async () => {
+    const getraenke = station('Getränke').id;
+    const res = await anna.post<OrderDto>('/api/orders', {
+      clientRequestId: requestId(),
+      kind: 'table',
+      tableId: table('Gang B', '2').id,
+      items: [
+        { custom: { name: 'Kuchen', priceCents: 250, stationId: getraenke }, qty: 1, optionIds: [], note: 'mit Sahne' },
+        { productId: product('Cola 0,5 l').id, qty: 1, optionIds: [] },
+        { custom: { name: 'Kuchen', priceCents: 250, stationId: getraenke }, qty: 1, optionIds: [], note: 'mit Sahne' },
+      ],
+    });
+    expect(res.status).toBe(201);
+    const kuchen = res.body.items.filter((i) => i.name === 'Kuchen');
+    expect(kuchen).toHaveLength(1);
+    expect(kuchen[0]).toMatchObject({ productId: null, qty: 2, unitPriceCents: 250, depositCents: 0, note: 'mit Sahne' });
+    expect(res.body.tickets.find((t) => t.id === kuchen[0].ticketId)!.stationName).toBe('Getränke');
+
+    const bon = (await jobs()).find((j) =>
+      bonToPlainText(j.doc, { widthChars: 48, codepage: 'cp858' }).includes('2x Kuchen'),
+    );
+    expect(bon).toBeDefined();
+    expect(bonToPlainText(bon!.doc, { widthChars: 48, codepage: 'cp858' })).toContain('! mit Sahne');
+
+    const stats = await admin.get<StatsResponse>('/api/admin/stats');
+    expect(stats.body.categories.find((c) => c.label === 'Freier Artikel')?.qty).toBe(2);
+  });
+
+  it('prüft freie Artikel', async () => {
+    const post = (item: Record<string, unknown>) =>
+      anna.post('/api/orders', {
+        clientRequestId: requestId(),
+        kind: 'table',
+        tableId: table('Gang B', '2').id,
+        items: [{ qty: 1, optionIds: [], ...item }],
+      });
+    const getraenke = station('Getränke').id;
+    expect((await post({ custom: { name: 'X', priceCents: 100, stationId: 999_999 } })).status).toBe(400);
+    expect((await post({ custom: { name: '  ', priceCents: 100, stationId: getraenke } })).status).toBe(400);
+    expect((await post({ custom: { name: 'X', priceCents: -1, stationId: getraenke } })).status).toBe(400);
+    expect(
+      (await post({ productId: product('Cola 0,5 l').id, custom: { name: 'X', priceCents: 1, stationId: getraenke } })).status,
+    ).toBe(400);
+    expect((await post({})).status).toBe(400);
+
+    await admin.put('/api/admin/settings', { settings: { customItems: false } });
+    const off = await post({ custom: { name: 'X', priceCents: 100, stationId: getraenke } });
+    expect(off.status).toBe(400);
+    expect(off.body.error).toContain('ausgeschaltet');
+    await admin.put('/api/admin/settings', { settings: { customItems: true } });
   });
 
   it('Küche sieht das Ticket am Tablet und der Bon kommt erst bei "Fertig"', async () => {

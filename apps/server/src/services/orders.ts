@@ -1,6 +1,7 @@
 import {
   buildPickupBon,
   buildTicketBon,
+  CUSTOM_ITEM_CATEGORY,
   type CancelItemsInput,
   type CreateOrderInput,
   type OrderDto,
@@ -45,7 +46,8 @@ function isUniqueViolation(err: unknown) {
 }
 
 interface ResolvedItem {
-  productId: number;
+  /** null bei freien Artikeln. */
+  productId: number | null;
   stationId: number;
   name: string;
   bonName: string;
@@ -58,23 +60,69 @@ interface ResolvedItem {
 }
 
 /** Prüft Produkte und Optionen und berechnet die Preise serverseitig. */
-async function resolveItems(tx: DbOrTx, tenantId: number, eventId: number, input: CreateOrderInput) {
-  const productIds = [...new Set(input.items.map((i) => i.productId))];
-  const productRows = await tx
-    .select({ product: products, categoryName: categories.name })
-    .from(products)
-    .innerJoin(categories, eq(categories.id, products.categoryId))
-    .where(and(eq(products.tenantId, tenantId), eq(products.eventId, eventId), inArray(products.id, productIds)));
+async function resolveItems(
+  tx: DbOrTx,
+  tenantId: number,
+  eventId: number,
+  input: CreateOrderInput,
+  allowCustom: boolean,
+) {
+  const productIds = [...new Set(input.items.flatMap((i) => (i.productId ? [i.productId] : [])))];
+  const productRows = productIds.length
+    ? await tx
+        .select({ product: products, categoryName: categories.name })
+        .from(products)
+        .innerJoin(categories, eq(categories.id, products.categoryId))
+        .where(and(eq(products.tenantId, tenantId), eq(products.eventId, eventId), inArray(products.id, productIds)))
+    : [];
   const productById = new Map(productRows.map((r) => [r.product.id, r]));
 
-  const links = await tx.select().from(productOptionGroups).where(inArray(productOptionGroups.productId, productIds));
+  const links = productIds.length
+    ? await tx.select().from(productOptionGroups).where(inArray(productOptionGroups.productId, productIds))
+    : [];
   const groupIds = [...new Set(links.map((l) => l.groupId))];
   const groupRows = groupIds.length ? await tx.select().from(optionGroups).where(inArray(optionGroups.id, groupIds)) : [];
   const optionRows = groupIds.length ? await tx.select().from(options).where(inArray(options.groupId, groupIds)) : [];
 
+  // Freie Artikel: Station muss zur laufenden Veranstaltung gehören.
+  const customStationIds = [...new Set(input.items.flatMap((i) => (i.custom ? [i.custom.stationId] : [])))];
+  if (customStationIds.length > 0) {
+    if (!allowCustom) throw badRequest('Freie Artikel sind für diesen Verein ausgeschaltet.');
+    const found = await tx
+      .select({ id: stations.id })
+      .from(stations)
+      .where(and(eq(stations.tenantId, tenantId), eq(stations.eventId, eventId), inArray(stations.id, customStationIds)));
+    if (found.length !== customStationIds.length) throw badRequest('Station für den freien Artikel nicht gefunden. Bitte neu laden.');
+  }
+
   const merged = new Map<string, ResolvedItem>();
   for (const item of input.items) {
-    const row = productById.get(item.productId);
+    const note = item.note?.trim() || null;
+    if (item.custom) {
+      const name = item.custom.name.trim();
+      if (!name) throw badRequest('Bitte einen Namen für den freien Artikel eingeben.');
+      const key = `custom|${item.custom.stationId}|${name}|${item.custom.priceCents}|${note ?? ''}`;
+      const existing = merged.get(key);
+      if (existing) {
+        existing.qty += item.qty;
+        continue;
+      }
+      merged.set(key, {
+        productId: null,
+        stationId: item.custom.stationId,
+        name,
+        bonName: name,
+        categoryName: CUSTOM_ITEM_CATEGORY,
+        unitPriceCents: item.custom.priceCents,
+        depositCents: 0,
+        qty: item.qty,
+        options: [],
+        note,
+      });
+      continue;
+    }
+
+    const row = item.productId ? productById.get(item.productId) : undefined;
     if (!row || !row.product.active) throw badRequest('Ein Produkt ist nicht mehr verfügbar. Bitte neu laden.');
     const product = row.product;
     if (product.soldOut) throw conflict(`"${product.name}" ist ausverkauft.`);
@@ -96,7 +144,6 @@ async function resolveItems(tx: DbOrTx, tenantId: number, eventId: number, input
       for (const o of inGroup) selected.push({ group: group.name, name: o.name, priceDeltaCents: o.priceDeltaCents });
     }
 
-    const note = item.note?.trim() || null;
     const key = `${product.id}|${selected.map((s) => `${s.group}:${s.name}`).join(',')}|${note ?? ''}`;
     const existing = merged.get(key);
     if (existing) {
@@ -207,7 +254,7 @@ export async function createOrder(
         areaName = t.areaName;
       }
 
-      const items = await resolveItems(tx, tenantId, event.id, input);
+      const items = await resolveItems(tx, tenantId, event.id, input, settings.customItems);
       const stationIds = [...new Set(items.map((i) => i.stationId))];
       const stationRows = await tx.select().from(stations).where(inArray(stations.id, stationIds));
 
